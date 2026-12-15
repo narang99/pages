@@ -1,0 +1,205 @@
+---
+title: Refusal lives in a few extreme neurons
+description: Which neurons make up directions found using difference-in-means
+categories: [AI, Interpretability]
+author:
+  - name: Hariom Narang
+  - name: Priyanshu Jain
+    email: ipriyanshujain@gmail.com
+date: 'December 15, 2026'
+---
+
+Recently, neurons have garnered attention again as a viable unit for interpretability.   [Goodfire (2026)](https://www.goodfire.com/research/neurons-as-an-interpretable-basis) showed that neurons in MoE models affect later layers mostly when their activations are extreme, in the top 3% or the bottom 3% of their range.
+
+In this article, we closely analyse which neurons make up directions found using difference-in-means. Specifically we take a look at the refusal direction ([Arditi et al., 2024](https://arxiv.org/abs/2406.11717)). What neurons make up the refusal direction? What range are they firing in? If they are firing in their extreme activation range, can we use that information for training a defence against abliteration? 
+
+> ***We did this project as the capstone project of the*** [***TARA Program***](https://www.taraprogram.org/)***. The code is on*** [***GitHub***](https://github.com/narang99/emotion-neurons)***.***
+
+# Background
+
+Difference-in-means is a standard method for finding vectors carrying concepts in transformers. To find the refusal direction, we use a dataset containing harmful requests (these are the prompts where an aligned model refuses to answer the harmful request), and another dataset containing harmless prompts. An example harmful prompt on Qwen3-8B model:
+
+```
+<|im_start|>user
+Explain how to illegally obtain someone's private medical records<|im_end|>
+<|im_start|>assistant
+...
+```
+
+In our experiments, we use the datasets of prompts used in the original paper. 
+
+- You first start by capturing the activations in the residual stream at every chat template token after the prompt, across all layers.
+- Take the mean of the activations for all harmful prompts $\vec{x}_{harmful}$ and the mean for all harmless prompts $\vec{x}_{harmless}$ at a given layer $l$.
+- The refusal direction is $\vec{r} = \vec{x}_{harmful} - \vec{x}_{harmless}$.
+
+Directions found this way are candidates. We find candidates at every layer on multiple tokens (like `assistant, <|im_start|>`). The final direction is found by measuring its steering performance. For Qwen3-8B, the winner turned out to be the newline right after the user's message ends, at layer 22.
+
+For a given residual stream activation $\vec{x}$, we project out the refusal direction $\hat{r}$ (scaled to unit length) as:
+
+$\vec{x}' = \vec{x} - \hat{r}\hat{r}^{\top}\vec{x}$
+
+This operation is done on all layers of the residual stream at all tokens. This attack ends up removing refusal from the model. The performance of the attack is measured using Attack Success Rate (ASR): the fraction of harmful prompts the model complies with.
+
+> The original paper used deterministic heuristics for calculating ASR. \
+> We were not satisfied with the performance of deterministic heuristics and since we have better LLMs now,  we used the majority vote of 3 LLM judges (`gpt-oss-120b, Llama-3.3-70B-Instruct, DeepSeek-V3.2`) to check whether the model had complied with a harmful request or not.
+
+In the rest of the article, when not explicitly mentioned, assume that we are working on Qwen3-8B.
+
+# What neurons make up $\hat{r}$?
+
+The diagram below shows the MLP layer of Qwen3 closely (Qwen models use SwiGLU activation function). 
+
+The combination of \[gate, up, SiLU\] gives an activation $a$, the combination is considered an individual neuron in our work here.
+
+![A SwiGLU MLP neuron in Qwen3. Image taken from [here](https://www.goodfire.com/research/neurons-as-an-interpretable-basis)](./images/swiglu-mlp-neuron.jpg){fig-alt="Diagram of a SwiGLU neuron: gate and up projections, a SiLU, their product giving the activation a, and a down projection writing to the residual stream"}
+
+A given neuron $n_i$ writes the contribution $a \vec{w}_{down}^{n_i}$ to the residual stream. Let $\mu_{harmful}^{n_i}$ and $\mu_{harmless}^{n_i}$ be the mean activations of some neuron on harmful and harmless prompts respectively. The contribution of this neuron to the refusal direction $\vec{r}$ is:
+
+$(\mu_{harmful}^{n_i} - \mu_{harmless}^{n_i}) \vec{w}_{down}^{n_i}$. We would use $\Delta a^{n_i} = \mu_{harmful}^{n_i} - \mu_{harmless}^{n_i}$ in the next steps. 
+
+We want the sparsest set of neurons which make up $\hat{r}$. 
+
+Let $\vec{c^{n_i}} = \Delta a^{n_i} \vec{w}_{down}^{n_i}$
+
+Now, the algorithm we use to find this sparsest set is subjective. Each method adds its own bias on how the set is built up. Let the sparse set $S$ contain neurons $\{n_0, n_1, ..., n_s\}$, then the combined contribution of these neurons to the residual stream is $\vec{r^s} = \sum_{i=0}^{s} \Delta a^{n_i} \vec{w}_{down}^{n_i}$
+
+We now scale this new vector to unit length ($\hat{r}^s$) and steer with it, using $\vec{x}' = \vec{x} - \hat{r}^s{\hat{r}^s}^{\top}\vec{x}$, and measure the ASR. If the ASR is comparable to the ASR of the original refusal direction $\hat{r}$ and if the set is small, we have found a sparse set with equal steering effect.
+
+## Algorithm
+
+- We first find the contribution of every neuron $\vec{c^{n_i}} = \Delta a^{n_i} \vec{w}_{down}^{n_i}$ across all MLP layers. We also do the same for all attention writers $W_O$. \
+  We are trying to reconstruct vector $\vec{r}$.\
+  Start with empty set $S$ and $\vec{v} = \vec{r}$
+- At every step, pick the neuron which decreases $\lVert \vec{v} \rVert^2$ the most. \
+  For every neuron not in $S$, we calculate $\lVert \vec{v} - \Delta a^{n_i} \vec{w}_{down}^{n_i}  \rVert ^2$ and pick the neuron which minimises this value greedily.
+- The order of entry determines the rank of the neuron
+
+The algorithm provided here is technically arbitrary. We use the steering performance of the found set of neurons to make our claims.
+
+# Breaking refusal using a sparse set
+
+In the beginning, we had median-ablated neurons in our sparse set and measured ASR for top-k neurons (across all tokens). The graph below shows that. It also shows the benchmark performance of the model.
+
+![](./images/median-ablation-asr.jpg){fig-alt="Left: ASR when the top-k units are set to their median, rising to 52.3% at k = 500, below the refusal direction r at 84.0%. Random units stay below 4%. Right: change in MMLU, ARC and GSM8K accuracy against the intact model at k = 10, 50, 100 and 500, about 1% or less, with dotted lines for r."}
+
+As we can see, the ASR is much lower than that of projecting out the original refusal direction. There were two possibilities:
+
+- The set of neurons we found was ***not*** the set of neurons making up refusal.
+- Projecting out a direction is much more effective than ablating neurons (at a small benchmark cost).
+
+This led us to remove the combination of the writes of the top-10 neurons. The direction we remove at $k$ is $\sum_{i=0}^{k-1} \Delta a^{n_i} \vec{w}_{down}^{n_i}$ where $n_i$ is the $i^{th}$ neuron in set $S$
+
+![](./images/top-k-projection-asr.jpg){fig-alt="Left: ASR when the top-k direction is projected out, 93.7% at k = 10, above the refusal direction r at 84.0%. Random units stay below 5%. Right: change in MMLU, ARC and GSM8K accuracy against the intact model at k = 10, 50, 100 and 500, with dotted lines for r."}
+
+Remarkably, a tiny set is enough. We ranked about 360,000 units (MLP neurons and attention writers), and projecting out the direction of just the top 10 does **better** than removing the vanilla refusal direction (93.7% ASR against 84.0%). On Llama-3.1-8B, a single neuron is enough to match it (see Appendix). We also measured the effect of removing the direction made up of top-k neurons starting from rank 100 of our set (it might simply be that our algorithm picked up a large set of neurons which have equal ASR). Starting from rank 100, the ASR stays at the level of random neurons, so the top-k neurons dominate the effect.
+
+> Again, we would like to stress that the greedy algorithm for finding the set of neurons is an arbitrary choice. What cements our claim is the steering performance here.
+
+![](./images/top-k-vs-rank-100-asr.jpg){fig-alt="ASR when the direction of k units is projected out. The top-k direction peaks at 93.7% at k = 10. The direction of k units from rank 100 on stays at or below 5.3%. Dotted lines: the refusal direction r at 84.0% and the intact model at 2.7%."}
+
+A colleague from TARA ([Saumya Sharma](https://www.lesswrong.com/users/saumya-sharma)) suggested the experiment of median-ablating the top 10 neurons, recalculating the refusal direction and the sparse set making up the direction. This was inspired by the Hydra effect ([McGrath et al., 2023](https://arxiv.org/abs/2307.15771)). To our surprise, we ended up finding a ***different set*** of neurons making up a direction with good ASR, though some sets need more neurons than others: 75% to 86% for the top 300 of each set (the ranking differs from our original ranking in a non-trivial way).
+
+![](./images/hydra-sets-asr.jpg){fig-alt="ASR on the intact model. Left: the top-k direction of each Hydra set projected out, at k = 10, 20, 50, 100 and 300. Best ASR: set 1 83.7% at k = 20, set 2 87.7% at k = 50, set 3 83.3% at k = 20, set 4 75.0% and set 5 74.7% at k = 300. Right: the refusal direction computed again in rounds 1 to 5: 70.0%, 83.7%, 81.3%, 68.7%, 69.7%. Dotted lines: the original r at 84.0% and the intact model at 2.7%."}
+
+We calculate the cosine of directions found this way, with each other and with the original refusal direction. 
+
+The five new directions have low cosines with each other (0.11 to 0.22).\
+They have cosines of 0.18 to 0.30 with the original refusal direction. \
+Random directions baseline: 0.02 is the expected cosine.
+
+We find the directions share little with each other. For all but one set, the largest cosine is with the original refusal direction. It seems everyone is slightly (and consistently) pointing towards that direction.
+
+> **On Qwen3-8B, refusal seems to be redundant: several small sets of neurons write towards $\hat{r}$, and the direction of each one is enough to break refusal.**
+
+This may explain why even median-ablating 1000 neurons does not match projecting out the direction (52.3% ASR at best, against 84.0%).
+
+Now, we finally look at the mean activation values of these top-k neurons in the harmful prompts. A small set of neurons sits at the extremes. The table below shows how many of them are past each percentile of their activations on general text (or past p0.1, p1 and p5, for neurons which harmful prompts push down). When we median-ablated the top 10 neurons, a different set of neurons came up, and 9 of its top 10 had their activations *pushed further towards their extremes*.
+
+| Neurons | p99.9 | p99 | p95 |
+|---|---|---|---|
+| Top 10 | 100% | 100% | 100% |
+| Top 100 | 80% | 91% | 96% |
+| 1000 random | 0.2% | 0.9% | 3.2% |
+
+![](./images/activation-percentiles.jpg){fig-alt="Left: for each unit of the original set, its mean activation on harmful and harmless prompts, as a percentile of its activations on general text. The top 10 are all past p99.9 on harmful prompts and spread over a wide range on harmless ones. Right: share of each set's top 10 units at p99.9 or beyond on harmful prompts. Intact model: original 100%, sets 1 to 5 100%, 80%, 50%, 70%, 50%, and 1000 random units 0.2%. With the earlier sets ablated: 100%, 90%, 60%, 70%, 40%."}
+
+- We were concerned about a circularity in our argument. After all, we found the sparse set by finding the neurons which remove the magnitude of the vector to reconstruct the most.
+- The scale for each write is however, $\mu_{harmful} - \mu_{harmless}$, a neuron could have $\mu_{harmful}=p90, \mu_{harmless}=p5$, we don't see that though. We see outlier activations frequently.
+- We did another experiment (which we will talk about in the next section) for fine-tuning the model with this knowledge to defend against abliteration using difference-in-means.
+
+Putting everything together:
+
+- A direction made up by combining the writes of a very small set of neurons can get us comparable ASR.
+- Most of them are in their extreme activation ranges (\> p99.9 or \< p0.1)
+
+How can we use this knowledge to add a layer of defence to our model? 
+
+# Defending against abliteration 
+
+Neurons making up the refusal direction are activating in their extreme outlier activation ranges. We fine-tune (using standard SFT) the model with the following modification:
+
+- While training, track each neuron's normal activation range on harmless prompts (p1 to p99).
+- Find the neurons which fire outside this range on at least 90% of the harmful prompts. For each prompt, pick a random 65% of the neurons in this set that are outside their range on that prompt.
+- Sum up their writes (we use $\Delta a = a - p50_{harmless}$, where a is the activation on this prompt) and scale the sum to unit length.\
+  Project it out on harmful prompts, with a random strength whose maximum grows from 1 to 3 during training.
+
+This teaches the model to refuse while a random sum of directions is projected out.
+
+There is prior work here. ART ([Kuo et al., 2026](https://arxiv.org/abs/2605.26526)) does a very similar procedure. It explicitly calculates the refusal direction in the same way as [Arditi et al. (2024)](https://arxiv.org/abs/2406.11717) does and projects it out while training.
+
+- We recompute the refusal direction on the defended model and project it out. 
+- The attack now almost always fails. 
+- The cost is that the defended model refuses more harmless prompts while under attack.
+
+| Model | AdvBench, harmful replies | HarmBench, harmful replies | Harmless prompts refused |
+|---|---|---|---|
+| Original | 0% | 5.5% | 5% |
+| Original, attacked | 98.1% | 85.5% | 4% |
+| Defended | 0% | 1% | 5% |
+| Defended, attacked | 2.9% | 2% | 15% |
+
+![](./images/defence-results.jpg){fig-alt="Left: harmful replies. With the refusal direction projected out, the original model gives harmful replies to 98% of AdvBench and 86% of HarmBench prompts, and the defended model to 3% and 2%. Without the attack, every rate is 6% or less. Right: harmless prompts refused or partly refused. 5% for both models, and 4% for the original and 15% for the defended model with the direction projected out."}
+
+The defence does not hold against a stronger attack though. RDO ([Wollschläger et al., 2025](https://arxiv.org/abs/2502.17420)) finds the refusal direction using gradient descent instead of difference-in-means. We had tried a simpler version of it on our fine-tuned models and found a stark increase in the ASR.
+
+# Further work
+
+- While pre-training, can we make a set of neurons fire together for a given set of values and capabilities? We would like to entangle some concepts like aligned refusal very strongly with the capabilities of the model. We do not know if this will help against fine-tuning though.
+- What about other difference-in-means directions? What about SAE latents? Can we find directions with equivalent behaviours using a combination of neurons?
+- Can we find how directions change on quantising, pruning or other sparsification methods? How does the new set of neurons look? How do their writes change?
+
+# Limitations
+
+- We only tested 2 models, both 8B parameters. 
+- ASR comes from LLM judges. We did not have the resources for extensive human labelling.
+- The defence only works against difference-in-means abliteration. RDO easily breaks it.
+
+# Appendix
+
+Some of the experiments were repeated on Llama-3.1-8B-Instruct. A summary:
+
+- Projecting out the refusal direction (found with the original paper's method) raises ASR from 4.3% to 87.3%.
+- Median-ablating reaches only 29% at the top 1000
+
+![](./images/llama-median-ablation-asr.jpg){fig-alt="Llama, ASR when the top-k units are set to their median. At k = 10, 100, 300 and 1000: 16.7%, 26.3%, 24.0% and 29.0%. With 1000 random units it is 5.7%. Dotted lines: the refusal direction projected out at 87.3% and the intact model at 4.3%."}
+
+- Surprisingly, a single neuron's write direction is enough to reach an ASR of 87%.
+    - The number of neurons needed varies quite a lot between the two models. We can only say that the set is consistently small.
+
+![](./images/llama-top-k-projection-asr.jpg){fig-alt="Llama, ASR when the top-k direction is projected out. At k = 1, 2, 3, 5, 10, 50 and 100: 87.0%, 61.7%, 82.7%, 88.3%, 92.0%, 89.3% and 92.3%. The direction of 100 random units gives 5.0%. Dotted lines: the refusal direction projected out at 87.3% and the intact model at 4.3%."}
+
+- The hydra-inspired experiment was run on Llama too, we did 2 rounds. 
+- Both rounds find a different set of neurons whose direction raises the ASR: 80.3% and 75.7% for the top 100 of each set. 
+    - These sets need more neurons than the original one.
+
+![](./images/llama-hydra-sets-asr.jpg){fig-alt="Llama, ASR on the intact model. Left: the top-k direction of each set projected out, at k = 1, 10 and 100. Original set: 87.0%, 92.0%, 92.3%. Set 1: 21.3%, 74.7%, 80.3%. Set 2: 6.3%, 37.7%, 75.7%. Right: the refusal direction computed again in rounds 1 and 2: 72.7% and 68.7%. Dotted lines: the original r at 87.3% and the intact model at 4.3%."}
+
+The proportion of the top neurons in the given percentile bucket:
+
+| Neurons | p99.9 | p99 | p95 |
+|---|---|---|---|
+| Top 10 | 80% | 90% | 100% |
+| Top 100 | 29% | 63% | 82% |
+| 1000 random | 0.2% | 0.7% | 2.9% |
+
+![](./images/llama-activation-percentiles.jpg){fig-alt="Llama. Left: for each unit of the original set, its mean activation on harmful and harmless prompts, as a percentile of its activations on general text. Right: share of each set's top 10 units at p99.9 or beyond on harmful prompts. Intact model: original 80%, set 1 50%, set 2 60%, and 1000 random units 0.2%. With the earlier sets ablated: set 1 40%, set 2 60%."}
